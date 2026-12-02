@@ -1,6 +1,6 @@
 """工作恢复告警的领办及实际处置记录。"""
 
-from ..control import approvals, directory
+from ..control import approvals, delegations, directory
 from ..values import choice, cursor, human, integer, object_value, refuse
 from . import lifecycle
 
@@ -17,7 +17,10 @@ def permitted(db, peer, issue):
     directory.role(peer, "safety")
     job = lifecycle.row(db, issue["job"])
     grant = approvals.request(db, job["grant_code"])
-    approvals.viewer(peer, grant)
+    if job["delegation"] is not None:
+        delegations.viewer(peer, delegations.request(db, job["delegation"]))
+    else:
+        approvals.viewer(peer, grant)
     return job
 
 

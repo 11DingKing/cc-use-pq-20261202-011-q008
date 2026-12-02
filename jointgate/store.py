@@ -8,7 +8,7 @@ import stat
 
 from .values import refuse, stamp
 
-SCHEMA_VERSION = 4601
+SCHEMA_VERSION = 4602
 SCHEMA = (
     """CREATE TABLE meta(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
        INSERT INTO meta VALUES('clock',0);""",
@@ -47,10 +47,19 @@ SCHEMA = (
        peer TEXT NOT NULL REFERENCES peers(code), approved INTEGER NOT NULL, note TEXT NOT NULL,
        at INTEGER NOT NULL, PRIMARY KEY(request,kind)
     );""",
+    """CREATE TABLE delegations(
+       code TEXT PRIMARY KEY, grant_code TEXT NOT NULL REFERENCES requests(code),
+       partner TEXT NOT NULL REFERENCES peers(code), vendor TEXT NOT NULL REFERENCES peers(code),
+       operation TEXT NOT NULL, limits BLOB NOT NULL, purpose TEXT NOT NULL,
+       proposed INTEGER NOT NULL, ends INTEGER NOT NULL, state TEXT NOT NULL,
+       confirmed INTEGER, reviewer TEXT REFERENCES peers(code), revoked INTEGER, reason TEXT,
+       CHECK(partner != vendor)
+    );""",
     """CREATE TABLE tickets(
        nonce TEXT PRIMARY KEY, grant_code TEXT NOT NULL REFERENCES requests(code),
        peer TEXT NOT NULL REFERENCES peers(code), fingerprint TEXT NOT NULL,
-       issued INTEGER NOT NULL, until INTEGER NOT NULL, payload BLOB NOT NULL, proof TEXT NOT NULL
+       issued INTEGER NOT NULL, until INTEGER NOT NULL, payload BLOB NOT NULL, proof TEXT NOT NULL,
+       delegation TEXT REFERENCES delegations(code)
     );""",
     """CREATE TABLE jobs(
        number INTEGER PRIMARY KEY, peer TEXT NOT NULL REFERENCES peers(code), call TEXT NOT NULL,
@@ -59,7 +68,7 @@ SCHEMA = (
        args BLOB NOT NULL, args_hash TEXT NOT NULL, state TEXT NOT NULL,
        submitted INTEGER NOT NULL, deadline INTEGER NOT NULL, changed INTEGER NOT NULL,
        attempts INTEGER NOT NULL DEFAULT 0, worker TEXT, fence TEXT, claim_until INTEGER,
-       result BLOB, failure TEXT, UNIQUE(peer,call)
+       result BLOB, failure TEXT, delegation TEXT REFERENCES delegations(code), UNIQUE(peer,call)
     );""",
     """CREATE TABLE attempts(
        job INTEGER NOT NULL REFERENCES jobs(number), generation INTEGER NOT NULL, worker TEXT NOT NULL,
@@ -85,6 +94,8 @@ SCHEMA = (
        CREATE INDEX grant_peer ON requests(peer,code);
        CREATE INDEX grant_slot ON requests(slot,code);
        CREATE INDEX jobs_grant ON jobs(grant_code,number);
+       CREATE INDEX jobs_delegation ON jobs(delegation,number);
+       CREATE INDEX delegation_grant ON delegations(grant_code,code);
        CREATE INDEX jobs_work ON jobs(state,deadline,number);
        CREATE INDEX jobs_bench ON jobs(bench,state);
        CREATE INDEX journal_subject ON journal(subject,ordinal);

@@ -128,10 +128,20 @@ def credentials(db, events, journal):
         issued = exactly(events.get(code, {}), "ticket-issued", row["peer"])
         if not issued or issued["at"] != row["issued"] or issued["facts"] != {
             "grant": row["grant_code"], "until": row["until"], "cert": row["fingerprint"],
+            "delegation": row["delegation"],
         }:
             yield issue("ticket", code, "issue")
         expected = {key: row[key] for key in ("nonce", "peer", "slot_revision", "bench", "operation", "issued", "until")}
-        expected |= {"format": 1, "cert": row["fingerprint"], "grant": row["grant_code"], "params": digest(json_value(row["limits"]))}
+        expected |= {"format": 1, "cert": row["fingerprint"], "grant": row["grant_code"],
+                     "delegation": row["delegation"]}
+        if row["delegation"] is None:
+            expected["params"] = digest(json_value(row["limits"]))
+        else:
+            found = db.execute("SELECT * FROM delegations WHERE code=?", (row["delegation"],)).fetchone()
+            if found is None or found["vendor"] != row["peer"] or found["grant_code"] != row["grant_code"]:
+                yield issue("ticket", code, "delegation")
+                continue
+            expected["params"] = digest(json_value(found["limits"]))
         if expected != data or not matches(seal(journal.key, "ticket", data), row["proof"]):
             yield issue("ticket", code, "binding")
         if (row["known_cert"] != row["fingerprint"] or row["state"] != "approved" or
@@ -163,3 +173,74 @@ def replacements(db, events):
     for subject, parts in events.items():
         if "peer-replaced" in parts and subject not in indexed:
             yield issue("replacement", subject, "missing_record")
+
+
+def delegations(db, events):
+    for row in db.execute(
+        """SELECT d.*,r.peer AS grant_peer,r.operation AS grant_operation,r.limits AS grant_limits,
+                  r.ends AS grant_ends,r.state AS grant_state,p.org AS partner_org,p.role AS partner_role,
+                  v.org AS vendor_org,v.role AS vendor_role,b.org AS bench_org
+           FROM delegations d JOIN requests r ON r.code=d.grant_code JOIN peers p ON p.code=d.partner
+           JOIN peers v ON v.code=d.vendor JOIN slots s ON s.code=r.slot JOIN benches b ON b.code=s.bench
+           ORDER BY d.code"""
+    ):
+        code = row["code"]
+        parts = events.get(code, {})
+        stored = json_value(row["limits"])
+        proposed = exactly(parts, "delegation-proposed", row["partner"])
+        expected = {"grant": row["grant_code"], "vendor": row["vendor"], "operation": row["operation"],
+                    "limits": stored, "starts": row["proposed"], "ends": row["ends"],
+                    "purpose_hash": digest(row["purpose"])}
+        if not proposed or proposed["facts"] != expected or proposed["at"] != row["proposed"]:
+            yield issue("delegation", code, "proposal")
+        if (row["grant_peer"] != row["partner"] or row["partner"] == row["vendor"] or
+                row["operation"] != row["grant_operation"] or row["state"] not in {"pending", "active", "revoked"}):
+            yield issue("delegation", code, "scope")
+        elif limits.narrow(row["operation"], json_value(row["grant_limits"]), stored) != stored:
+            yield issue("delegation", code, "limits")
+        if (row["partner_role"] != "partner" or row["vendor_role"] != "partner" or
+                not row["proposed"] < row["ends"] <= row["grant_ends"] or
+                row["vendor_org"] in {row["partner_org"], row["bench_org"]}):
+            yield issue("delegation", code, "parties")
+        decisions = parts.get("delegation-confirmed", ())
+        revoked = exactly(parts, "delegation-revoked")
+        if row["state"] == "pending":
+            if decisions or revoked or row["confirmed"] is not None or row["revoked"] is not None:
+                yield issue("delegation", code, "pending_state")
+            continue
+        approval = [item for item in decisions if item["facts"].get("approved")]
+        if len(decisions) > 1 or (row["state"] == "active" and len(approval) != 1):
+            yield issue("delegation", code, "confirmation_missing")
+            continue
+        if approval:
+            confirmed = approval[0]
+            expected_facts = {"approved": True, "vendor": row["vendor"], "limits": stored,
+                              "ends": row["ends"], "note_hash": confirmed["facts"].get("note_hash")}
+            if confirmed["facts"] != expected_facts:
+                yield issue("delegation", code, "confirmation")
+            reviewer = db.execute("SELECT org,role FROM peers WHERE code=?", (row["reviewer"],)).fetchone()
+            if (confirmed["actor"] != row["reviewer"] or reviewer is None or reviewer["role"] != "steward"
+                    or reviewer["org"] != row["bench_org"]):
+                yield issue("delegation", code, "confirmation_authority")
+            if row["state"] == "revoked":
+                if bool(revoked) != (row["revoked"] is not None) or (revoked and (
+                        revoked["at"] != row["revoked"] or revoked["facts"].get("reason") != row["reason"]
+                        or revoked["actor"] not in {row["partner"], row["reviewer"]})):
+                    yield issue("delegation", code, "revocation")
+            elif revoked or row["revoked"] is not None or row["reason"] is not None:
+                yield issue("delegation", code, "unexpected_revocation")
+        elif decisions:
+            rejected = decisions[0]
+            reviewer = db.execute("SELECT org,role FROM peers WHERE code=?", (row["reviewer"],)).fetchone()
+            if (row["state"] != "revoked" or row["confirmed"] is None or row["revoked"] is not None
+                    or rejected["actor"] != row["reviewer"] or reviewer is None
+                    or reviewer["role"] != "steward" or reviewer["org"] != row["bench_org"]
+                    or row["confirmed"] != rejected["at"]):
+                yield issue("delegation", code, "rejection")
+        else:
+            # 企业或资源方在确认前撤回委托，只留一条撤回记录。
+            if (row["state"] != "revoked" or row["confirmed"] is not None or row["revoked"] is None
+                    or not revoked or revoked["at"] != row["revoked"]
+                    or revoked["facts"].get("reason") != row["reason"]
+                    or revoked["actor"] not in {row["partner"], row["reviewer"]}):
+                yield issue("delegation", code, "withdrawal")

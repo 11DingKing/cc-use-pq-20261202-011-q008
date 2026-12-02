@@ -121,5 +121,6 @@ def view(db, peer, now, raw, journal):
     votes = db.execute("SELECT kind,approved,note,at FROM reviews WHERE request=? ORDER BY kind", (row["code"],)).fetchall()
     charge, = db.execute("SELECT count(*) FROM jobs WHERE grant_code=?", (row["code"],)).fetchone()
     return {key: row[key] for key in keys} | {
-        "block": base_issue(row, now), "limits": json_value(row["limits"]), "reviews": [dict(vote) for vote in votes], "recorded_calls": charge,
+        "block": base_issue(row, now), "limits": json_value(row["limits"]), "reviews": [dict(vote) for vote in votes],
+        "recorded_calls": charge, "remaining": max(0, row["quota"] - charge),
     }

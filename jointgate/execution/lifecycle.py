@@ -2,7 +2,7 @@
 
 import secrets
 
-from ..control import approvals, limits
+from ..control import approvals, delegations, limits
 from ..values import digest, hexadecimal, ident, integer, json_bytes, json_value, object_value, refuse
 from . import models
 
@@ -19,13 +19,23 @@ def row(db, number):
     return result
 
 
-def denied(grant, job, now):
+def denied(grant, job, now, delegation=None):
     scope = approvals.base_issue(grant, now)
     if scope:
         return scope
+    if delegation is not None:
+        scope = delegations.active(delegation, now)
+        if scope:
+            return scope
     if job["deadline"] <= now:
         return "job_deadline"
     return None
+
+
+def delegation_of(db, slot):
+    if slot["delegation"] is None:
+        return None
+    return delegations.request(db, slot["delegation"])
 
 
 def end_attempt(db, slot, now, outcome):
@@ -53,12 +63,15 @@ def transition(db, journal, now, slot, state, reason, actor="scheduler"):
 def reap(db, now, journal):
     stats = {"stopped": 0, "expired": 0, "requeued": 0, "failed": 0}
     active = db.execute("SELECT * FROM jobs WHERE state IN ('reserved','working') ORDER BY number").fetchall()
-    grants = {}
+    grants, delegations_of = {}, {}
     for slot in active:
         code = slot["grant_code"]
         if code not in grants:
             grants[code] = approvals.request(db, code)
-        reason = denied(grants[code], slot, now)
+        delegated = slot["delegation"]
+        if delegated is not None and delegated not in delegations_of:
+            delegations_of[delegated] = delegations.request(db, delegated)
+        reason = denied(grants[code], slot, now, delegations_of.get(delegated))
         if reason:
             state = "expired" if reason in {"job_deadline", "grant_time"} else "stopped"
             transition(db, journal, now, slot, state, reason)
@@ -83,11 +96,13 @@ def claim(db, now, raw, journal):
     ).fetchone()
     if target is None:
         return {"claim": None}
-    grant = approvals.request(db, target["grant_code"])
-    if denied(grant, target, now):
+    granted = approvals.request(db, target["grant_code"])
+    delegating = delegation_of(db, target)
+    if denied(granted, target, now, delegating):
         refuse("integrity", "待运行工作不符合当前资格")
+    frozen = json_value(delegating["limits"] if delegating is not None else granted["limits"])
     args = json_value(target["args"])
-    limits.authorize_args(target["operation"], json_value(grant["limits"]), args)
+    limits.authorize_args(target["operation"], frozen, args)
     generation = target["attempts"] + 1
     if generation > MAX_ATTEMPTS:
         refuse("integrity", "待运行工作的代次超出恢复上限")
@@ -126,10 +141,11 @@ def complete(db, now, raw, journal):
     object_value(raw, ("job", "generation", "worker", "fence", "result"))
     slot = owned_fence(db, now, raw)
     grant = approvals.request(db, slot["grant_code"])
-    if denied(grant, slot, now):
+    if denied(grant, slot, now, delegation_of(db, slot)):
         refuse("claim_stale", "原授权在结果提交前停止")
     args = json_value(slot["args"])
-    limits.authorize_args(slot["operation"], json_value(grant["limits"]), args)
+    frozen = json_value(delegation_of(db, slot)["limits"]) if slot["delegation"] is not None else json_value(grant["limits"])
+    limits.authorize_args(slot["operation"], frozen, args)
     expected = models.evaluate(grant["adapter"], slot["operation"], args)
     if json_bytes(raw["result"]) != json_bytes(expected):
         refuse("result", "计算结果与预留合成模型不相符")
@@ -137,7 +153,8 @@ def complete(db, now, raw, journal):
     db.execute("""UPDATE jobs SET state='done',changed=?,worker=NULL,fence=NULL,claim_until=NULL,result=?
                   WHERE number=?""", (now, json_bytes(expected), slot["number"]))
     journal.record(db, now, slot["worker"], "job-done", str(slot["number"]),
-                   {"generation": slot["attempts"], "result_hash": digest(expected), "grant": slot["grant_code"]})
+                   {"generation": slot["attempts"], "result_hash": digest(expected), "grant": slot["grant_code"],
+                    "delegation": slot["delegation"]})
     return {"job": slot["number"], "state": "done", "result_hash": digest(expected)}
 
 

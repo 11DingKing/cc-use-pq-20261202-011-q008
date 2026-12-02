@@ -3,7 +3,7 @@
 import time
 
 from . import ledger, monitor, review
-from .control import approvals, calendar, directory, intake, renewal, tickets
+from .control import approvals, calendar, delegations, directory, intake, renewal, tickets
 from .execution import broker, lifecycle, oversight, receipt
 from .network import frames
 from .store import business_time, savepoint
@@ -13,11 +13,15 @@ LOOKUP = {
     "windows": calendar.listing, "grant-state": approvals.view,
     "job-state": broker.status, "job-list": broker.listing, "job-result": broker.result,
     "alerts": oversight.listing, "grants": intake.board, "job-receipt": receipt.issue,
+    "delegations": delegations.listing, "delegation-state": delegations.view,
 }
 MUTATE = {
     "open-window": calendar.open_window, "cancel-window": calendar.cancel,
     "request-grant": approvals.submit, "review-grant": approvals.review, "stop-grant": approvals.stop,
-    "issue-ticket": tickets.issue, "reserve-job": broker.admission, "cancel-job": lifecycle.abort,
+    "issue-ticket": tickets.issue, "issue-delegated-ticket": tickets.issue_delegated,
+    "reserve-job": broker.admission, "cancel-job": lifecycle.abort,
+    "propose-delegation": delegations.propose, "review-delegation": delegations.review,
+    "revoke-delegation": delegations.revoke,
     "assign-alert": oversight.assign, "resolve-alert": oversight.resolve,
 }
 ACTIONS = LOOKUP | MUTATE
@@ -52,7 +56,7 @@ class Gateway:
                    (peer.code, raw["reference"], incoming, json_bytes(result), at))
         self.journal.record(db, at, peer.code, "request-committed", peer.code + "/" + raw["reference"],
                             {"action": action, "incoming": incoming, "result_hash": digest(result)})
-        if action in {"cancel-window", "stop-grant"}:
+        if action in {"cancel-window", "stop-grant", "revoke-delegation"}:
             lifecycle.reap(db, at, self.journal)
         return result
 

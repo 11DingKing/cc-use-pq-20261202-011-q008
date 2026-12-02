@@ -55,7 +55,8 @@ def replay(row, parts, attempts):
                 if facts["reason"] not in {"grant_time", "job_deadline"} or now < row["deadline"]:
                     return "expiration"
             elif target == "stopped":
-                if facts["reason"] not in {"grant_closed", "peer_closed", "bench_closed", "window_closed", "partner_canceled"}:
+                if facts["reason"] not in {"grant_closed", "peer_closed", "bench_closed", "window_closed",
+                                       "partner_canceled", "delegation_closed", "vendor_closed", "delegation_time"}:
                     return "stop_reason"
                 expected_actor = row["peer"] if facts["reason"] == "partner_canceled" else "scheduler"
                 if item["actor"] != expected_actor:
@@ -86,7 +87,8 @@ def jobs(db, events):
     holding, totals = {}, {}
     for row in db.execute(
         """SELECT j.*,t.issued,t.until,t.peer AS ticket_peer,t.grant_code AS ticket_grant,
-                  r.quota,r.limits,r.operation AS grant_operation,s.bench AS grant_bench,b.parallel,b.adapter
+                  t.delegation AS ticket_delegation,r.quota,r.limits,r.operation AS grant_operation,
+                  s.bench AS grant_bench,b.parallel,b.adapter
            FROM jobs j JOIN tickets t ON j.ticket=t.nonce JOIN requests r ON r.code=j.grant_code
            JOIN slots s ON s.code=r.slot JOIN benches b ON b.code=j.bench ORDER BY j.number"""
     ):
@@ -96,16 +98,21 @@ def jobs(db, events):
         arguments = json_value(row["args"])
         if not reserved or reserved["at"] != row["submitted"] or reserved["facts"] != {
             "grant": key, "ticket": row["ticket"], "args_hash": row["args_hash"],
-            "deadline": row["deadline"], "call": row["call"],
+            "deadline": row["deadline"], "call": row["call"], "delegation": row["delegation"],
         }:
             yield issue("job", label, "reservation")
-        if (row["grant_code"], row["peer"], row["bench"], row["operation"]) != (
-            row["ticket_grant"], row["ticket_peer"], row["grant_bench"], row["grant_operation"],
-        ) or not row["issued"] <= row["submitted"] < row["deadline"] <= row["until"]:
+        if row["delegation"] is None:
+            frozen = json_value(row["limits"])
+            scope_ok = (row["grant_code"], row["peer"], row["bench"], row["operation"]) == (
+                row["ticket_grant"], row["ticket_peer"], row["grant_bench"], row["grant_operation"],
+            )
+        else:
+            frozen, scope_ok = delegation_scope(db, events, row)
+        if not scope_ok or not row["issued"] <= row["submitted"] < row["deadline"] <= row["until"]:
             yield issue("job", label, "scope")
         if arguments != models.normalize(row["adapter"], row["operation"], arguments) or digest(arguments) != row["args_hash"]:
             yield issue("job", label, "input")
-        limits.authorize_args(row["operation"], json_value(row["limits"]), arguments)
+        limits.authorize_args(row["operation"], frozen, arguments)
         attempts = {attempt["generation"]: attempt for attempt in db.execute(
             "SELECT * FROM attempts WHERE job=? ORDER BY generation", (row["number"],)
         )}
@@ -127,6 +134,16 @@ def jobs(db, events):
         totals[key] = totals.get(key, 0) + 1
         if totals[key] > row["quota"]:
             yield issue("grant", key, "quota")
+
+
+def delegation_scope(db, events, row):
+    """受托任务须回到已确认委托的厂商与参数，且凭据确属该委托。"""
+    found = db.execute("SELECT * FROM delegations WHERE code=?", (row["delegation"],)).fetchone()
+    if found is None or (row["ticket_delegation"], row["peer"], row["operation"], row["grant_code"]) != (
+        row["delegation"], found["vendor"], found["operation"], found["grant_code"],
+    ) or row["ticket_grant"] != row["grant_code"]:
+        return {}, False
+    return json_value(found["limits"]), True
 
 
 def alerts(db, events):

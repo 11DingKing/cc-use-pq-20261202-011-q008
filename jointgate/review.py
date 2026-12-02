@@ -11,8 +11,8 @@ MAX_REPORT = 80
 
 CREATIONS = {"org-opened": ("orgs", "code"), "peer-enrolled": ("peers", "code"),
              "bench-enrolled": ("benches", "code"), "window-opened": ("slots", "code"),
-             "grant-requested": ("requests", "code"), "ticket-issued": ("tickets", "nonce"),
-             "job-reserved": ("jobs", "number")}
+             "grant-requested": ("requests", "code"), "delegation-proposed": ("delegations", "code"),
+             "ticket-issued": ("tickets", "nonce"), "job-reserved": ("jobs", "number")}
 
 
 def by_subject(db):
@@ -43,6 +43,7 @@ def complete_review(db, events, journal):
         "calendar": authorities.windows(db, events),
         "renewal": authorities.replacements(db, events),
         "approvals": authorities.grants(db, events),
+        "delegation": authorities.delegations(db, events),
         "tickets": authorities.credentials(db, events, journal),
         "operations": operations.jobs(db, events),
         "alerts": operations.alerts(db, events),
@@ -70,6 +71,7 @@ def inspect(db, journal):
             if len(details) == MAX_REPORT:
                 break
     counts = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-              for table in ("orgs", "peers", "replacements", "benches", "slots", "requests", "tickets", "jobs", "attempts", "alerts")}
+              for table in ("orgs", "peers", "replacements", "benches", "slots", "requests", "delegations",
+                            "tickets", "jobs", "attempts", "alerts")}
     return {"ok": sqlite_ok and references and history["ok"] and not details,
             "sqlite": sqlite_ok, "references": references, "history": history, "findings": details, "counts": counts}

@@ -1,6 +1,6 @@
 """值班席查看哪些位置被占，哪些接力已经需要回收。"""
 
-from .control import approvals
+from .control import approvals, delegations
 from .execution import broker, lifecycle
 from .values import ident, integer, json_value, object_value
 
@@ -12,7 +12,8 @@ def queue_for(db, bench, at):
     until = []
     for one in candidates:
         grant = approvals.request(db, one["grant_code"])
-        if lifecycle.denied(grant, one, at):
+        delegated = lifecycle.delegation_of(db, one)
+        if lifecycle.denied(grant, one, at, delegated):
             result["needs_sweep"] += 1
         elif one["claim_until"] is not None and one["claim_until"] <= at:
             result["needs_sweep"] += 1
@@ -41,8 +42,12 @@ def availability(db, code, at):
     result = []
     for row in rows[:100]:
         grant = approvals.request(db, row["code"])
+        left = row["quota"] - row["reserved"]
         result.append({"grant": row["code"], "starts": row["starts"], "ends": row["ends"],
-                       "blocked": approvals.base_issue(grant, at), "left": row["quota"] - row["reserved"]})
+                       "blocked": approvals.base_issue(grant, at), "left": left,
+                       "delegations": db.execute(
+                           "SELECT count(*) FROM delegations WHERE grant_code=? AND state='active'",
+                           (row["code"],)).fetchone()[0]})
     return {"grants": result, "truncated": len(rows) > 100}
 
 
@@ -74,7 +79,8 @@ def trace(db, raw):
                                ORDER BY ordinal""", (str(job["number"]),)).fetchall()
     attempts = db.execute("""SELECT generation,worker,claimed,until,ended,outcome FROM attempts
                              WHERE job=? ORDER BY generation""", (job["number"],)).fetchall()
-    receipt = db.execute("SELECT nonce,issued,until,fingerprint FROM tickets WHERE nonce=?", (job["ticket"],)).fetchone()
+    receipt = db.execute("SELECT nonce,issued,until,fingerprint,delegation FROM tickets WHERE nonce=?",
+                         (job["ticket"],)).fetchone()
     alerts = db.execute("SELECT ordinal,reason,opened,assigned,resolved FROM alerts WHERE job=? ORDER BY ordinal",
                         (job["number"],)).fetchall()
     return {"job": broker.public(job), "input_hash": job["args_hash"], "ticket": dict(receipt),
